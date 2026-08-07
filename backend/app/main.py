@@ -68,9 +68,26 @@ async def _session_sweep_loop() -> None:
 async def lifespan(app: FastAPI):
     """Application startup and shutdown lifecycle."""
     logger.info("Starting up — creating database tables...")
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
-    logger.info("Database tables ready.")
+    max_retries = 10
+    retry_interval = 2
+    for attempt in range(1, max_retries + 1):
+        try:
+            async with engine.begin() as conn:
+                await conn.run_sync(Base.metadata.create_all)
+            logger.info("Database tables ready.")
+            break
+        except Exception as exc:
+            if attempt == max_retries:
+                logger.error("Failed to connect to database after %d attempts: %s", max_retries, exc)
+                raise
+            logger.warning(
+                "Database connection attempt %d/%d failed (%s). Retrying in %ds...",
+                attempt,
+                max_retries,
+                exc,
+                retry_interval,
+            )
+            await asyncio.sleep(retry_interval)
 
     persist_task = asyncio.create_task(_periodic_persist_loop())
     sweep_task = asyncio.create_task(_session_sweep_loop())
