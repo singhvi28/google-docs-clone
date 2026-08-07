@@ -237,11 +237,10 @@ export default function Editor() {
             {connected ? 'Connected' : 'Offline'}
           </div>
           
-          {/* 
           <div className="editor-users">
             <Users size={14} />
             <span>{editorCount}</span>
-          </div> */}
+          </div>
 
           <div className="editor-share-wrapper">
             <button
