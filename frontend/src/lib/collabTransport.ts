@@ -82,9 +82,27 @@ class WebTransportCollab implements CollabTransport {
     this.transport = transport;
   }
 
-  static async connect(url: string, handlers: Handlers): Promise<WebTransportCollab> {
+  static async connect(url: string, handlers: Handlers, timeoutMs = 5000): Promise<WebTransportCollab> {
     const transport = new WebTransport(url);
-    await transport.ready;
+
+    let timerId: ReturnType<typeof setTimeout> | undefined;
+    const timeoutPromise = new Promise<never>((_, reject) => {
+      timerId = setTimeout(() => {
+        try {
+          transport.close();
+        } catch {
+          /* ignore close error */
+        }
+        reject(new Error(`QUIC handshake timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+    });
+
+    try {
+      await Promise.race([transport.ready, timeoutPromise]);
+    } finally {
+      if (timerId) clearTimeout(timerId);
+    }
+
     const collab = new WebTransportCollab(transport);
 
     const stream = await transport.createBidirectionalStream();
