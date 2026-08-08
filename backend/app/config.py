@@ -9,8 +9,8 @@ ROOT_ENV_FILE = Path(__file__).resolve().parents[2] / ".env"
 class Settings(BaseSettings):
     """Application settings loaded from environment variables."""
 
-    # Database
-    DATABASE_URL: str = "postgresql+asyncpg://gdocs:gdocs_secret@localhost:5432/gdocs_prod"
+    # Database (Neon serverless Postgres)
+    DATABASE_URL: str = "postgresql://user:password@ep-example-pooler.region.aws.neon.tech/neondb?sslmode=require"
 
     # Redis
     REDIS_URL: str = "redis://localhost:6379/0"

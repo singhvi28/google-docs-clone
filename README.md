@@ -133,7 +133,8 @@ google-docs-clone/
 
 - **Node.js** ≥ 20
 - **Python** ≥ 3.12
-- **Docker** + **Docker Compose** (for Postgres & Redis)
+- **Docker** + **Docker Compose** (for Redis)
+- A **Neon** PostgreSQL database ([neon.tech](https://neon.tech)) — free tier works
 - A **Google OAuth** client ID/secret ([console.cloud.google.com](https://console.cloud.google.com))
 
 
@@ -144,17 +145,24 @@ google-docs-clone/
 git clone <repo-url> google-docs-clone
 cd google-docs-clone
 
-# Copy and fill in your Google OAuth credentials
+# Copy and fill in credentials
 cp backend/.env.example .env
-# Edit .env with your GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET
+```
+
+Edit `.env` with your **Neon connection string** (from the Neon dashboard → Connection Details → use the **pooled** connection string) and Google OAuth credentials:
+
+```env
+DATABASE_URL=postgresql://user:password@ep-xyz-pooler.region.aws.neon.tech/neondb?sslmode=require
+GOOGLE_CLIENT_ID=...
+GOOGLE_CLIENT_SECRET=...
 ```
 
 
 
-### 2. Start Infrastructure (Postgres + Redis)
+### 2. Start Redis
 
 ```bash
-docker compose up -d postgres redis
+docker compose up -d redis
 ```
 
 
@@ -227,7 +235,7 @@ Tests cover:
 
 | Variable               | Description                              | Default                                                             |
 | ---------------------- | ---------------------------------------- | ------------------------------------------------------------------- |
-| `DATABASE_URL`         | PostgreSQL async connection string       | `postgresql+asyncpg://gdocs:gdocs_secret@localhost:5432/gdocs_prod` |
+| `DATABASE_URL`         | Neon PostgreSQL connection string (use pooler URL with `sslmode=require`) | *(required)* |
 | `REDIS_URL`            | Redis connection string                  | `redis://localhost:6379/0`                                          |
 | `GOOGLE_CLIENT_ID`     | Google OAuth client ID                   | *(required)*                                                        |
 | `GOOGLE_CLIENT_SECRET` | Google OAuth client secret               | *(required)*                                                        |
@@ -301,10 +309,10 @@ Tests cover:
 | **Frontend**       | React 19, TypeScript, Vite, Tiptap (ProseMirror), Yjs, Lucide Icons  |
 | **Backend (TCP)**  | Python 3.12, FastAPI, Hypercorn (ASGI), SQLAlchemy (async), Authlib  |
 | **Backend (QUIC)** | aioquic 1.2 — standalone HTTP/3 WebTransport server                  |
-| **Database**       | PostgreSQL 16 (documents stored as BYTEA CRDT blobs)                 |
+| **Database**       | Neon serverless PostgreSQL (documents stored as BYTEA CRDT blobs)     |
 | **Cache/Pub-Sub**  | Redis 7 (CRDT append-log, editor counters, pub/sub, approval queues) |
 | **Auth**           | Google OAuth 2.0 + JWT                                               |
-| **Infra**          | Docker Compose (TCP :8000, UDP :4433, Postgres, Redis)               |
+| **Infra**          | Docker Compose (Redis), Neon (Postgres)                              |
 
 
 ---
