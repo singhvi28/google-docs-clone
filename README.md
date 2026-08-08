@@ -42,56 +42,7 @@ Confirms distributed Pub/Sub fan-out across processes/containers (not in-memory 
 
 ## 🏗️ Architecture
 
-```text
-┌─────────────────────────────────────────────────────────────────────┐
-│                            FRONTEND                                 │
-│  React + TypeScript + Vite                                          │
-│  ┌────────────┐  ┌────────────┐  ┌────────────────────────────────┐ │
-│  │  Tiptap    │  │    Yjs     │  │     collabTransport.ts         │ │
-│  │  Editor    │←→│   CRDT     │←→│  Prefer WebTransport (QUIC)    │ │
-│  │            │  │            │  │  Fallback → WebSocket (TCP)    │ │
-│  └────────────┘  └────────────┘  └───────────┬────────────────────┘ │
-│                                              │                      │
-│  ┌─────── Viewer (read-only) ────────────────┼────────────────────┐ │
-│  │  EventSource ← SSE stream                 │                    │ │
-│  └───────────────────────────────────────────┼────────────────────┘ │
-└──────────────────────────────────────────────┼──────────────────────┘
-                                               │
-              ┌────────────────────────────────┼──────────────────┐
-              │  WebTransport (QUIC/HTTP3)     │  WebSocket (TCP) │
-              │  UDP :4433 (preferred)         │  TCP :8000       │
-              │  • streams → CRDT deltas       │  • JSON frames   │
-              │  • datagrams → cursors         │                  │
-              └────────────────────────────────┼──────────────────┘
-                                               │
-┌──────────────────────────────────────────────┼──────────────────────┐
-│                         BACKEND              │                      │
-│                                              │                      │
-│  ┌───────────────────────────────────────────┼───────────────────┐  │
-│  │  /ws/doc/{edit_key}   WebSocket (TCP)  ←──┤                   │  │
-│  │  /wt/doc/{edit_key}   WebTransport     ←──┘                   │  │
-│  │  Collaboration Handlers (shared logic)                        │  │
-│  │  • Auth check → Permission check → Editor limit               │  │
-│  │  • Broadcast updates to all editors                           │  │
-│  │  • Approval workflow for new editors                          │  │
-│  └───────────┬───────────────────────────────────────────────────┘  │
-│              │                                                      │
-│  ┌───────────┼──────────────────┐                                   │
-│  │  /api/view/{view_key}/stream │  SSE (HTTP GET, text/event-stream)│
-│  │  Read-only viewer handler    │  Unidirectional, no QUIC needed   │
-│  └───────────┬──────────────────┘                                   │
-│              │                                                      │
-│  ┌───────────▼───────────┐    ┌──────────────────────────┐          │
-│  │       Redis           │    │     PostgreSQL           │          │
-│  │  • CRDT append-log    │───→│  • users                 │          │
-│  │  • Pub/Sub channels   │    │  • documents (BYTEA)     │          │
-│  │  • Editor counters    │    │  • document_permissions  │          │
-│  │  • Approval queues    │    └──────────────────────────┘          │
-│  └───────────────────────┘                                          │
-│                                                                     │
-│  FastAPI + Hypercorn (TCP :8000)   aioquic (UDP :4433, TLS required)│
-└─────────────────────────────────────────────────────────────────────┘
-```
+![Backend architecture diagram](ARCHITECTURE.png)
 
 
 
@@ -165,6 +116,7 @@ google-docs-clone/
 │   ├── package.json
 │   └── vite.config.ts
 ├── docker-compose.yml               # Postgres + Redis + Backend + Frontend
+├── ARCHITECTURE.png                 # Backend architecture diagram
 ├── .env                             # Environment variables (git-ignored)
 └── NOTES.md                         # Detailed architecture notes
 ```
