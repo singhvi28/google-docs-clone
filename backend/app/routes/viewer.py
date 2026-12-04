@@ -14,7 +14,7 @@ from sqlalchemy import select
 
 from app.database import async_session_factory
 from app.models import Document
-from app.services.redis_service import (
+from app.services.redis import (
     get_merged_crdt_state,
     seed_crdt_state_if_empty,
     subscribe_to_document,

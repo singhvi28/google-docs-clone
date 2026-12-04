@@ -14,7 +14,7 @@ import logging
 from typing import Any, Dict, List, Optional
 
 from app.config import get_settings
-from app.services.redis_service import publish_update
+from app.services.redis import publish_update
 
 logger = logging.getLogger(__name__)
 settings = get_settings()

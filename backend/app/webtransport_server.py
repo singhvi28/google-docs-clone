@@ -42,7 +42,7 @@ from app.database import async_session_factory
 from app.models import Document, DocumentPermission
 from app.routes.auth import decode_access_token
 from app.services.awareness_batcher import enqueue_awareness, expand_awareness_messages
-from app.services.redis_service import (
+from app.services.redis import (
     append_crdt_update,
     get_merged_crdt_state,
     heartbeat_editor_session,

@@ -3,7 +3,10 @@ import json
 
 import pytest
 
-from app.services import redis_service
+from app.services import redis as redis_service
+from app.services.redis import connection as redis_connection
+from app.services.redis import crdt as redis_crdt
+from app.services.redis import sessions as redis_sessions
 from app.services import awareness_batcher
 
 
@@ -125,7 +128,7 @@ class FakeRedis:
 @pytest.fixture
 def fake_redis(monkeypatch):
     fake = FakeRedis()
-    monkeypatch.setattr(redis_service, "_redis_pool", fake)
+    monkeypatch.setattr(redis_connection, "_redis_pool", fake)
     return fake
 
 
@@ -220,7 +223,7 @@ async def test_editor_sessions_register_heartbeat_and_unregister(fake_redis):
     assert await redis_service.get_active_editor_count("edit-1") == 0
     assert await redis_service.register_editor_session("edit-1", "s1") == 1
     assert await redis_service.register_editor_session("edit-1", "s2") == 2
-    assert fake_redis.expirations["doc:session:edit-1:s1"] == redis_service.settings.SESSION_TTL_SECONDS
+    assert fake_redis.expirations["doc:session:edit-1:s1"] == redis_sessions.settings.SESSION_TTL_SECONDS
 
     assert await redis_service.heartbeat_editor_session("edit-1", "s1") is True
     assert await redis_service.unregister_editor_session("edit-1", "s1") == 1
@@ -257,7 +260,7 @@ async def test_sweep_stale_editor_sessions(fake_redis):
 
 @pytest.mark.asyncio
 async def test_checkpoint_compacts_log_at_threshold(fake_redis, monkeypatch):
-    monkeypatch.setattr(redis_service.settings, "CRDT_CHECKPOINT_THRESHOLD", 5)
+    monkeypatch.setattr(redis_crdt.settings, "CRDT_CHECKPOINT_THRESHOLD", 5)
 
     from pycrdt import Doc, Text
 
@@ -296,7 +299,7 @@ async def test_publish_update_and_close_redis(fake_redis):
     await redis_service.close_redis()
 
     assert fake_redis.closed is True
-    assert redis_service._redis_pool is None
+    assert redis_connection._redis_pool is None
 
 
 @pytest.mark.asyncio

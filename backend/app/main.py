@@ -11,7 +11,7 @@ from starlette.middleware.sessions import SessionMiddleware
 
 from app.config import get_settings
 from app.database import engine, Base
-from app.services.redis_service import (
+from app.services.redis import (
     close_redis,
     get_dirty_documents,
     sweep_stale_editor_sessions,
