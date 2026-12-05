@@ -17,8 +17,10 @@ Validated with **two backend containers** behind **NGINX** (REST/WebSocket on `:
 |------|--------|--------|
 | **Cross-instance reflector** | Client A → `backend1:8000`, Client B → `backend2:8001`, same doc via Redis Pub/Sub | **30/30** round-trips, **0 misses** — avg **4.4 ms**, p95 **5.0 ms** |
 | **Locust load** | **40** concurrent WebSocket editors through NGINX LB, 20s | **4,819** requests, **0 failures**, ~**245 req/s** |
+| **Viewer SSE — Multi-Doc (400 viewers)** | `10 docs × 40 viewers`, `200 sync/s + 400 awareness/s` (`baseline` vs `ViewerHub @ 1000 ms`) | Redis conns **410 → 9**, Redis CPU **22.6% → 2.9%**, loop lag p95 **22.0 → 2.0 ms**, SSE **6,550 → 400 frames/s**, completeness **81.4% → 100.0%** |
+| **Viewer SSE — Hot Doc (300 viewers)** | `1 doc × 300 viewers`, `40 sync/s + 40 awareness/s` (`baseline` vs `ViewerHub @ 1000 ms`) | Redis conns **301 → 2** (**150×**), Redis CPU **23.6% → 0.6%** (**39×**), loop lag p95 **20.0 → 1.0 ms**, SSE **9,638 → 300 frames/s**, completeness **79.8% → 100.0%** |
 
-Confirms distributed Pub/Sub fan-out across processes/containers (not in-memory WebSocket registries). Docker stack: `docker compose -f stress/docker-compose.stress.yml up`.
+Confirms distributed Pub/Sub fan-out across processes/containers (not in-memory WebSocket registries) and `O(1)` per-worker viewer multiplexing. Reproduce the viewer SSE benchmark locally with `backend/.venv/bin/python stress/bench_viewer_sse.py`; Docker stack: `docker compose -f stress/docker-compose.stress.yml up`.
 
 ---
 
@@ -55,7 +57,7 @@ Confirms distributed Pub/Sub fan-out across processes/containers (not in-memory 
   - **Bidirectional streams** (reliable, ordered) — carry Yjs CRDT sync deltas and control messages (approve/deny editor)
   - **Datagrams** (unreliable, unordered) — carry awareness/cursor updates; fire-and-forget avoids head-of-line blocking that TCP/WebSocket would cause
 - **Yjs (CRDT)**: Conflict-free Replicated Data Types handle all real-time editing complexity on the client side. The backend is entirely unaware of the document semantics; it blindly relays base64-encoded binary updates between clients.
-- **SSE Viewer Stream**: Read-only viewers connect via `GET /api/view/{view_key}/stream`. The server pushes an initial CRDT snapshot followed by live Pub/Sub deltas as `text/event-stream` events. No QUIC needed — the stream is unidirectional.
+- **SSE Viewer Stream (`ViewerHub` + Paced Replay)**: Read-only viewers connect via `GET /api/view/{view_key}/stream`. A per-worker multiplexed `ViewerHub` (`app/services/viewer_hub.py`) shares **1 Redis Pub/Sub socket and 1 reader task** across all viewed documents on a worker, drops awareness frames once, coalesces `sync_update` deltas into `1000 ms` `sync_batch` frames, and fans out in $O(1)$ via a bounded ring buffer (`deque(maxlen=16)`) + `asyncio.Event` swap (with `15s` `: keepalive` comments). On the frontend, `viewerReplay.ts` smoothly replays each batch's native Yjs deltas (`maxDurationMs = 850 ms`, `maxStepMs = 180 ms`) with full rich-text fidelity.
 - **Redis (State & Coordination)**:
   - **CRDT Append-Log**: An append-only list of binary updates per document, used to reconstruct the merged state for new joiners.
   - **Pub/Sub Channels**: Broadcasts updates across all backend processes/workers (horizontally scalable — no sticky sessions required).
@@ -87,7 +89,9 @@ google-docs-clone/
 │   │   │   ├── collab.py            # WebSocket collaboration (TCP fallback)
 │   │   │   └── viewer.py            # SSE read-only viewer
 │   │   └── services/
-│   │       └── redis_service.py     # Redis caching, pub/sub, counters
+│   │       ├── redis/               # Modular Redis package (connection, crdt, dirty, sessions, pubsub, approval)
+│   │       ├── awareness_batcher.py # 25ms cursor batching before Redis Pub/Sub
+│   │       └── viewer_hub.py        # Per-worker multiplexed SSE viewer hub (1s batching + ring fan-out)
 │   ├── tests/                       # Unit + integration tests
 │   ├── start.sh                     # Launches both aioquic + Hypercorn
 │   ├── Dockerfile
@@ -111,7 +115,8 @@ google-docs-clone/
 │   │   │   └── useAuth.tsx          # Auth context + provider
 │   │   └── lib/
 │   │       ├── api.ts               # REST + WS + WT URL helpers
-│   │       └── collabTransport.ts   # WebTransport/WebSocket negotiation
+│   │       ├── collabTransport.ts   # WebTransport/WebSocket negotiation
+│   │       └── viewerReplay.ts      # Single-timer paced Yjs replay for SSE viewers
 │   ├── index.html
 │   ├── package.json
 │   └── vite.config.ts
@@ -245,6 +250,8 @@ Tests cover:
 | `WEBTRANSPORT_PORT`    | UDP port for QUIC/WebTransport server    | `4433`                                                              |
 | `TLS_CERTFILE`         | TLS certificate path (required for QUIC) | `certs/cert.pem`                                                    |
 | `TLS_KEYFILE`          | TLS private key path (required for QUIC) | `certs/key.pem`                                                     |
+| `VIEWER_BATCH_INTERVAL_MS` | Coalescing window for viewer `sync_batch` SSEs | `1000`                                                        |
+| `VIEWER_KEEPALIVE_INTERVAL_SECONDS` | Idle `: keepalive` comment cadence on viewer SSEs | `15`                                                 |
 
 
 

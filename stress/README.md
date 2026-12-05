@@ -80,6 +80,8 @@ Stop local instances: `./stress/stop_dual_local.sh`
 | `reflector_latency.py` | **Accurate** A→Redis→B latency (must-run) |
 | `metrics.sh` | Redis ops/sec, update-log length, CPU |
 | `loop_lag_probe.py` | Helper notes for asyncio lag under load |
+| `bench_viewer_sse.py` | Self-contained sustained-load benchmark comparing legacy vs `ViewerHub` SSE |
+| `bench_viewer_sse_app.py` | ASGI benchmark app hosting both `/bench/baseline/{key}` (legacy) and `/bench/v2/{key}` (`ViewerHub`) |
 
 ## Endpoints
 
@@ -157,4 +159,16 @@ WEBTRANSPORT_PORT=4434
 ./stress/stop_dual_local.sh
 docker compose -f stress/docker-compose.stress.yml down -v
 rm -f stress/.session.env
+```
+
+## Viewer SSE Benchmark (Baseline vs. `ViewerHub`)
+
+Self-contained benchmark that spawns an ephemeral local `redis-server` and `hypercorn` (`uvloop`) worker hosting both the legacy per-viewer SSE handler (`/bench/baseline/{edit_key}`) and the multiplexed `ViewerHub` v2 handler (`/bench/v2/{edit_key}`):
+
+```bash
+# Full sweep (baseline + 500ms, 1000ms, 2000ms, 3000ms, 4000ms, 5000ms)
+backend/.venv/bin/python stress/bench_viewer_sse.py
+
+# Quick spot-check (e.g., 3s per config, baseline vs 1000ms)
+backend/.venv/bin/python stress/bench_viewer_sse.py --duration 3 --intervals 1000
 ```

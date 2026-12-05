@@ -46,7 +46,7 @@ User B (Worker 2) ◄──subscribe────────┘
 
 **Result:** Workers are interchangeable. Cross-instance latency under stress (reflector A on `:8000`, B on `:8001`) measured ~1–2 ms with zero misses.
 
-**Key files:** `app/routes/collab.py` (`redis_listener`, `_publish`), `app/services/redis_service.py` (`publish_update`, `subscribe_to_document`).
+**Key files:** `app/routes/collab.py` (`redis_listener`, `_publish`), `app/services/redis/pubsub.py` (`publish_update`, `subscribe_to_document`).
 
 ---
 
@@ -84,7 +84,7 @@ Valid Yjs traffic is preserved; garbage stress markers no longer take down the r
 (`test_merge_crdt_updates_skips_corrupt_frames_without_crashing`,  
 `test_merge_crdt_updates_returns_none_when_all_frames_are_corrupt`)
 
-**Key file:** `app/services/redis_service.py` (`merge_crdt_updates`).
+**Key file:** `app/services/redis/crdt.py` (`merge_crdt_updates`).
 
 ---
 
@@ -114,7 +114,7 @@ merged = await asyncio.to_thread(merge_crdt_updates, updates)
 
 Applied in `get_merged_crdt_state`, `flush_to_postgres`, `persist_crdt_to_postgres`, and `maybe_checkpoint_crdt_log`.
 
-**Key files:** `app/services/redis_service.py`, `app/routes/collab.py`.
+**Key files:** `app/services/redis/crdt.py`, `app/routes/collab.py`.
 
 ---
 
@@ -145,7 +145,7 @@ Checkpoint runs automatically after each `append_crdt_update` (cheap `LLEN` shor
 
 **Config:** `CRDT_CHECKPOINT_THRESHOLD` in `app/config.py`.
 
-**Key file:** `app/services/redis_service.py` (`maybe_checkpoint_crdt_log`, `append_crdt_update`).
+**Key file:** `app/services/redis/crdt.py` (`maybe_checkpoint_crdt_log`, `append_crdt_update`).
 
 ---
 
@@ -241,7 +241,45 @@ Lifespan sweeper (`_session_sweep_loop`) periodically drops sessions whose TTL k
 
 **Config:** `SESSION_TTL_SECONDS`, `SESSION_HEARTBEAT_INTERVAL_SECONDS`, `SESSION_SWEEP_INTERVAL_SECONDS` in `app/config.py`.
 
-**Key files:** `app/services/redis_service.py`, `app/routes/collab.py`, `app/webtransport_server.py`, `app/main.py`.
+**Key files:** `app/services/redis/sessions.py`, `app/routes/collab.py`, `app/webtransport_server.py`, `app/main.py`.
+
+---
+
+## Bottleneck 8: Per-viewer Redis Pub/Sub connections & unbatched SSE fan-out
+
+### What was wrong
+
+Each read-only SSE viewer opened its own dedicated Redis Pub/Sub connection (`subscribe_to_document`) and forwarded every `sync_update` immediately (1 SSE per keystroke), while also waking up on every `25 ms` `awareness_batch` only to discard it. Idle streams had no keepalive comments, so reverse proxies dropped them.
+
+### Why that was a problem
+
+| Symptom | Root cause |
+|---------|------------|
+| Redis connection & CPU spike under many viewers | Uncapped viewers each held a dedicated Redis TCP socket and coroutine |
+| Event-loop lag (`20–22 ms` p95) and dropped deltas (`~80%` completeness) | Hundreds of viewer coroutines serialized and flushed every keystroke |
+| Idle SSE disconnects | No periodic `: keepalive` comment frames |
+
+### How we fixed it — Per-worker `ViewerHub` + `1000 ms` `sync_batch`
+
+1. **Single shared Redis Pub/Sub connection per worker** (`app/services/viewer_hub.py`): multiplexes all locally viewed documents over 1 socket and 1 reader task (0 when idle), discarding awareness once per worker.
+2. **Lazy `VIEWER_BATCH_INTERVAL_MS` (`1000 ms`) coalescing**: buffers `sync_update` deltas per doc and flushes one `{"type":"sync_batch","updates":[...]}` frame in $O(1)$ via a bounded `deque(maxlen=16)` ring + `asyncio.Event` swap (per-viewer state is a single `last_seq` integer; stalled viewers >16 batches behind close cleanly so `EventSource` auto-resyncs).
+3. **Subscribe-before-snapshot + `15s` keepalive**: `viewer.py` subscribes before `get_merged_crdt_state` so no delta is missed during join, and emits `: keepalive\n\n` on idle timeout.
+4. **Paced frontend replay** (`frontend/src/lib/viewerReplay.ts`): replays each `sync_batch` smoothly via native `Y.applyUpdate` (`maxDurationMs = 850 ms`, `maxStepMs = 180 ms`).
+
+### Sustained-load benchmark (`stress/bench_viewer_sse.py`)
+
+Measured on real local `redis-server` + `hypercorn` (`uvloop`), comparing the legacy per-viewer handler against `ViewerHub` (`500 ms`–`5000 ms` sweep; `1000 ms` chosen at the knee of diminishing returns):
+
+| Profile | Mode | Redis Conns | Redis CPU | Loop Lag p95 | SSE Frames/s | Completeness | Latency p95 |
+|---|---|---:|---:|---:|---:|---:|---:|
+| **10 docs × 40 viewers** (200 sync/s + 400 aw/s) | Baseline | 410 | 22.6% | 22.0 ms | 6,550.0 | 81.37% | 1,951.4 ms |
+| **10 docs × 40 viewers** | **v2 @ 1000 ms** | **9** | **2.9%** | **2.0 ms** | **400.0** | **100.00%** | **1,037.3 ms** |
+| **1 hot doc × 300 viewers** (40 sync/s + 40 aw/s) | Baseline | 301 | 23.6% | 20.0 ms | 9,637.5 | 79.81% | 2,070.1 ms |
+| **1 hot doc × 300 viewers** | **v2 @ 1000 ms** | **2** | **0.6%** | **1.0 ms** | **300.0** | **100.00%** | **1,051.5 ms** |
+
+**Reproduce:** `backend/.venv/bin/python stress/bench_viewer_sse.py`
+
+**Key files:** `app/services/viewer_hub.py`, `app/routes/viewer.py`, `app/config.py`, `frontend/src/lib/viewerReplay.ts`, `frontend/src/pages/Viewer.tsx`.
 
 ---
 
@@ -256,5 +294,6 @@ Lifespan sweeper (`_session_sweep_loop`) periodically drops sessions whose TTL k
 | 5 | Flush only on last editor | Data loss on Redis failure | Periodic `persist_crdt_to_postgres` every 60s |
 | 6 | Per-frame awareness Pub/Sub | O(N²) message amplification | 25ms awareness batching; expand on receive |
 | 7 | INCR/DECR editor counter | Zombie sessions block flush | TTL session SET + heartbeat + sweeper |
+| 8 | Per-viewer Redis Pub/Sub & unbatched SSE | Redis conn/CPU exhaustion, 20ms loop lag, idle drops | Shared per-worker `ViewerHub`, `1000 ms` `sync_batch`, `O(1)` ring fan-out, `15s` keepalive |
 
 More interview-oriented detail (simple explanations, diagrams, talking points) lives in [`../NOTES.md`](../NOTES.md) §20.
