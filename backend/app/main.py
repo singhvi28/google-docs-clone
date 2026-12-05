@@ -16,6 +16,7 @@ from app.services.redis import (
     get_dirty_documents,
     sweep_stale_editor_sessions,
 )
+from app.services.viewer_hub import close_viewer_hub
 from app.routes import auth, documents, collab, viewer
 
 logging.basicConfig(
@@ -100,7 +101,8 @@ async def lifespan(app: FastAPI):
                 await task
             except asyncio.CancelledError:
                 pass
-        logger.info("Shutting down — closing Redis...")
+        logger.info("Shutting down — closing viewer hub and Redis...")
+        await close_viewer_hub()
         await close_redis()
         await engine.dispose()
         logger.info("Shutdown complete.")

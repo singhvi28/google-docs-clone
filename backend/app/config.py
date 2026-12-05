@@ -37,6 +37,10 @@ class Settings(BaseSettings):
     SESSION_SWEEP_INTERVAL_SECONDS: int = 15
     AWARENESS_BATCH_WINDOW_MS: int = 25
 
+    # Viewer SSE batching & keepalive
+    VIEWER_BATCH_INTERVAL_MS: int = 1000
+    VIEWER_KEEPALIVE_INTERVAL_SECONDS: int = 15
+
     # WebTransport / QUIC
     WEBTRANSPORT_PORT: int = 4433
     TLS_CERTFILE: str = "certs/cert.pem"

@@ -1,9 +1,11 @@
+import asyncio
 import base64
 import json
 
 import pytest
 
 from app.routes import viewer
+from app.services import viewer_hub as vh_mod
 
 
 class FakeRequest:
@@ -16,21 +18,40 @@ class FakeRequest:
         return self.calls > self.disconnect_after
 
 
-class FakePubSub:
-    def __init__(self, messages=None):
-        self._messages = list(messages or [])
-        self.unsubscribed = False
+class FakeSharedPubSub:
+    def __init__(self, initial_messages=None):
+        self._queue: asyncio.Queue[dict | None] = asyncio.Queue()
+        for msg in initial_messages or []:
+            self._queue.put_nowait(msg)
+        self.subscribed = set()
         self.closed = False
 
-    async def listen(self):
-        for message in self._messages:
-            yield message
+    async def subscribe(self, *channels):
+        for ch in channels:
+            self.subscribed.add(ch)
 
-    async def unsubscribe(self, channel):
-        self.unsubscribed = True
+    async def unsubscribe(self, *channels):
+        for ch in channels:
+            self.subscribed.discard(ch)
+
+    async def listen(self):
+        while not self.closed:
+            msg = await self._queue.get()
+            if msg is None:
+                break
+            yield msg
 
     async def aclose(self):
         self.closed = True
+        await self._queue.put(None)
+
+
+class FakeRedis:
+    def __init__(self, pubsub):
+        self._pubsub = pubsub
+
+    def pubsub(self):
+        return self._pubsub
 
 
 @pytest.mark.asyncio
@@ -66,25 +87,29 @@ async def test_viewer_sse_streams_initial_merged_state(
         edit_key="edit-viewer",
         view_key="view-viewer",
     )
+    fake_ps = FakeSharedPubSub()
     monkeypatch.setattr(viewer, "async_session_factory", session_factory)
     monkeypatch.setattr(
         viewer, "get_merged_crdt_state", lambda edit_key: _async_return(b"state")
     )
     monkeypatch.setattr(
-        viewer, "subscribe_to_document", lambda edit_key: _async_return(FakePubSub())
+        vh_mod, "get_redis", lambda: _async_return(FakeRedis(fake_ps))
     )
 
-    response = await viewer.viewer_sse("view-viewer", FakeRequest())
-    chunk = await anext(response.body_iterator)
+    try:
+        response = await viewer.viewer_sse("view-viewer", FakeRequest())
+        chunk = await anext(response.body_iterator)
 
-    assert response.status_code == 200
-    assert chunk == (
-        f'data: {{"type":"state","data":"{base64.b64encode(b"state").decode()}"}}\n\n'
-    )
+        assert response.status_code == 200
+        assert chunk == (
+            f'data: {{"type":"state","data":"{base64.b64encode(b"state").decode()}"}}\n\n'
+        )
+    finally:
+        await vh_mod.reset_viewer_hub_for_tests()
 
 
 @pytest.mark.asyncio
-async def test_viewer_sse_streams_live_sync_updates_from_pubsub(
+async def test_viewer_sse_streams_batched_sync_updates_from_hub(
     session_factory, make_user, make_document, monkeypatch
 ):
     creator = await make_user(email="viewer-live@example.com")
@@ -97,34 +122,87 @@ async def test_viewer_sse_streams_live_sync_updates_from_pubsub(
     monkeypatch.setattr(
         viewer, "get_merged_crdt_state", lambda edit_key: _async_return(None)
     )
+    monkeypatch.setattr(vh_mod.settings, "VIEWER_BATCH_INTERVAL_MS", 20)
 
-    live_msg = json.dumps({
+    live_msg_1 = json.dumps({
         "type": "sync_update",
         "data": "ZGVsdGE=",
         "_sid": "editor-1",
     }).encode()
-    pubsub = FakePubSub([
-        {"type": "subscribe", "data": b"ok"},
-        {"type": "message", "data": json.dumps({"type": "awareness", "data": "x"}).encode()},
-        {"type": "message", "data": live_msg},
+    live_msg_2 = json.dumps({
+        "type": "sync_update",
+        "data": "ZGVsdGEy",
+        "_sid": "editor-2",
+    }).encode()
+    fake_ps = FakeSharedPubSub([
+        {"type": "subscribe", "channel": b"channel:edit-viewer-live", "data": b"ok"},
+        {
+            "type": "message",
+            "channel": b"channel:edit-viewer-live",
+            "data": json.dumps({"type": "awareness", "data": "x"}).encode(),
+        },
+        {"type": "message", "channel": b"channel:edit-viewer-live", "data": live_msg_1},
+        {"type": "message", "channel": b"channel:edit-viewer-live", "data": live_msg_2},
     ])
     monkeypatch.setattr(
-        viewer, "subscribe_to_document", lambda edit_key: _async_return(pubsub)
+        vh_mod, "get_redis", lambda: _async_return(FakeRedis(fake_ps))
     )
 
-    response = await viewer.viewer_sse(
-        "view-viewer-live", FakeRequest(disconnect_after=10)
-    )
-    chunks = []
-    async for chunk in response.body_iterator:
-        chunks.append(chunk)
-        if len(chunks) >= 2:
-            break
+    try:
+        response = await viewer.viewer_sse(
+            "view-viewer-live", FakeRequest(disconnect_after=10)
+        )
+        chunks = []
+        async for chunk in response.body_iterator:
+            chunks.append(chunk)
+            if len(chunks) >= 2:
+                break
 
-    assert chunks[0] == 'data: {"type":"heartbeat"}\n\n'
-    assert '"type": "sync_update"' in chunks[1] or '"type":"sync_update"' in chunks[1]
-    assert "ZGVsdGE=" in chunks[1]
-    assert "_sid" not in chunks[1]
+        assert chunks[0] == 'data: {"type":"heartbeat"}\n\n'
+        payload = json.loads(chunks[1][len("data: "):])
+        assert payload == {
+            "type": "sync_batch",
+            "updates": ["ZGVsdGE=", "ZGVsdGEy"],
+        }
+        assert "_sid" not in chunks[1]
+    finally:
+        await vh_mod.reset_viewer_hub_for_tests()
+
+
+@pytest.mark.asyncio
+async def test_viewer_sse_emits_keepalive_when_idle(
+    session_factory, make_user, make_document, monkeypatch
+):
+    creator = await make_user(email="viewer-idle@example.com")
+    await make_document(
+        creator=creator,
+        edit_key="edit-viewer-idle",
+        view_key="view-viewer-idle",
+    )
+    fake_ps = FakeSharedPubSub()
+    monkeypatch.setattr(viewer, "async_session_factory", session_factory)
+    monkeypatch.setattr(
+        viewer, "get_merged_crdt_state", lambda edit_key: _async_return(None)
+    )
+    monkeypatch.setattr(
+        vh_mod, "get_redis", lambda: _async_return(FakeRedis(fake_ps))
+    )
+    monkeypatch.setattr(viewer.settings, "VIEWER_KEEPALIVE_INTERVAL_SECONDS", 1)
+
+    try:
+        response = await viewer.viewer_sse(
+            "view-viewer-idle", FakeRequest(disconnect_after=5)
+        )
+        chunks = []
+        async for chunk in response.body_iterator:
+            chunks.append(chunk)
+            if len(chunks) >= 2:
+                break
+
+        assert chunks[0] == 'data: {"type":"heartbeat"}\n\n'
+        assert chunks[1] == ": keepalive\n\n"
+    finally:
+        await vh_mod.reset_viewer_hub_for_tests()
 
 
 @pytest.mark.asyncio
@@ -143,23 +221,27 @@ async def test_viewer_sse_streams_persisted_state_when_log_is_empty(
     async def fake_seed(edit_key, state):
         seeded[edit_key] = state
 
+    fake_ps = FakeSharedPubSub()
     monkeypatch.setattr(viewer, "async_session_factory", session_factory)
     monkeypatch.setattr(
         viewer, "get_merged_crdt_state", lambda edit_key: _async_return(None)
     )
     monkeypatch.setattr(viewer, "seed_crdt_state_if_empty", fake_seed)
     monkeypatch.setattr(
-        viewer, "subscribe_to_document", lambda edit_key: _async_return(FakePubSub())
+        vh_mod, "get_redis", lambda: _async_return(FakeRedis(fake_ps))
     )
 
-    response = await viewer.viewer_sse("view-viewer-fallback", FakeRequest())
-    chunk = await anext(response.body_iterator)
+    try:
+        response = await viewer.viewer_sse("view-viewer-fallback", FakeRequest())
+        chunk = await anext(response.body_iterator)
 
-    assert response.status_code == 200
-    assert chunk == (
-        f'data: {{"type":"state","data":"{base64.b64encode(b"persisted-state").decode()}"}}\n\n'
-    )
-    assert seeded == {"edit-viewer-fallback": b"persisted-state"}
+        assert response.status_code == 200
+        assert chunk == (
+            f'data: {{"type":"state","data":"{base64.b64encode(b"persisted-state").decode()}"}}\n\n'
+        )
+        assert seeded == {"edit-viewer-fallback": b"persisted-state"}
+    finally:
+        await vh_mod.reset_viewer_hub_for_tests()
 
 
 async def _async_return(value):

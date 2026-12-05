@@ -11,6 +11,7 @@ import Collaboration from '@tiptap/extension-collaboration';
 import * as Y from 'yjs';
 import { api } from '../lib/api';
 import { decodeYjsUpdate } from '../lib/yjsSync';
+import { createViewerReplay } from '../lib/viewerReplay';
 import { Eye, FileText, Radio } from 'lucide-react';
 import './Viewer.css';
 
@@ -44,7 +45,8 @@ export default function Viewer() {
       .then(doc => setDocTitle(doc.title))
       .catch(console.error);
 
-    // SSE connection for live updates
+    // SSE connection for live updates (replay ceiling = 85% of 1000ms batch window)
+    const replay = createViewerReplay(ydoc, 850, 180);
     const eventSource = new EventSource(api.getViewerStreamUrl(viewKey));
 
     eventSource.onopen = () => setIsLive(true);
@@ -53,14 +55,22 @@ export default function Viewer() {
     eventSource.onmessage = (event) => {
       try {
         const msg = JSON.parse(event.data);
-        // Initial snapshot (`state`) or live incremental deltas (`sync_update`)
-        if ((msg.type === 'state' || msg.type === 'sync_update' || msg.type === 'sync_state') && msg.data) {
+        if (msg.type === 'sync_batch' && Array.isArray(msg.updates)) {
+          replay.enqueueBatch(msg.updates);
+        } else if (
+          (msg.type === 'state' || msg.type === 'sync_state' || msg.type === 'sync_update') &&
+          msg.data
+        ) {
+          if (msg.type === 'state' || msg.type === 'sync_state') {
+            replay.flushNow();
+          }
           Y.applyUpdate(ydoc, decodeYjsUpdate(msg.data), 'remote');
         }
       } catch { /* ignore parse errors */ }
     };
 
     return () => {
+      replay.destroy();
       eventSource.close();
     };
   }, [viewKey, ydoc]);
